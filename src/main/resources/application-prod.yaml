@@ -83,3 +83,9 @@ audio:
     url: ws://192.168.1.179:8186/whisper-realtime/ws/audio/icc-stts
   trans:
     path: D:/ICC-APP/ICC-STTS/trans
+
+
+hunyuan:
+  config:
+    url: http://180.129.87.143:30082/v1/chat/completions
+
