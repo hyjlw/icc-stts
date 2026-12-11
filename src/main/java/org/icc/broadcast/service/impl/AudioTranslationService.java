@@ -19,7 +19,7 @@ public class AudioTranslationService {
 
     private static final Executor TRANS_POOL = ThreadPoolExecutorFactory.getSingle(10000);
 
-    private final GoogleTranslateService googleTranslateService;
+    private final HunyuanTranslateService hunyuanTranslateService;
 
     private final AudioGenerateService audioGenerateService;
     private final BroadcastAudioService broadcastAudioService;
@@ -36,9 +36,9 @@ public class AudioTranslationService {
                 String text = audioInfo.getRawText();
 
                 long startTime = System.currentTimeMillis();
-                String provider = googleTranslateService.getProvider();
+                String provider = hunyuanTranslateService.getProvider();
 
-                SpeechResult speechResult = googleTranslateService.translateText(srcLang, destLang, text);
+                SpeechResult speechResult = hunyuanTranslateService.translateText(srcLang, destLang, text);
 
                 if(speechResult == null) {
                     log.warn("No translation result from {}", provider);
