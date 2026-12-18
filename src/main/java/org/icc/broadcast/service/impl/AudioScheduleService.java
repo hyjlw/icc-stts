@@ -29,6 +29,7 @@ public class AudioScheduleService {
     private final RawAudioProcessService rawAudioProcessService;
 
     private final AudioPlayService audioPlayService;
+    private final TranslationContextHolder translationContextHolder;
 
     @Setter
     @Getter
@@ -78,11 +79,14 @@ public class AudioScheduleService {
         audioPlayService.setAudioFileCount(0);
         audioPlayService.setValidToPlay(false);
 
+        translationContextHolder.clear();
+
         this.started = true;
     }
 
     public void stopSession() {
         this.started = false;
+        translationContextHolder.clear();
         if (audioWebSocketClient != null) {
             audioWebSocketClient.setStarted(false);
         }

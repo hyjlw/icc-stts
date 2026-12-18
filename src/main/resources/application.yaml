@@ -96,6 +96,8 @@ hunyuan:
     temperature: 0.1
     max-tokens: 512
     system-prompt: "Translate the following segment into {destLang}, without additional explanation."
+    context-size: 3
+    context-max-gap-seconds: 60
     lang-map:
       my-MM: Burmese
       my: Burmese

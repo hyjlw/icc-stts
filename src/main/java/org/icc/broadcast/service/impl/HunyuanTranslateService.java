@@ -26,6 +26,8 @@ import java.util.List;
 @RequiredArgsConstructor
 public class HunyuanTranslateService {
 
+    private static final int MIN_LEAK_CHECK_LENGTH = 8;
+
     @Getter
     private String provider = "hunyuan";
 
@@ -34,7 +36,12 @@ public class HunyuanTranslateService {
     private final RestTemplate restTemplate;
 
     public SpeechResult translateText(String srcLang, String destLang, String text) {
-        log.info("start to hunyuan translate: {}->{}, {}", srcLang, destLang, text);
+        return translateText(srcLang, destLang, text, List.of());
+    }
+
+    public SpeechResult translateText(String srcLang, String destLang, String text,
+                                      List<TranslationContextHolder.Entry> context) {
+        log.info("start to hunyuan translate: {}->{}, {}, context size: {}", srcLang, destLang, text, context.size());
 
         String errMsg = "success";
         SpeechResult speechResult = SpeechResult.builder()
@@ -51,31 +58,19 @@ public class HunyuanTranslateService {
             }
 
             String destLangText = resolveLangName(destLang);
-            String systemPrompt = hunyuanConfig.getSystemPrompt().replace("{destLang}", destLangText);
 
-            ChatCompletionReq req = ChatCompletionReq.builder()
-                    .model(hunyuanConfig.getModel())
-                    .messages(List.of(
-                            ChatMessage.builder().role("system").content(systemPrompt).build(),
-                            ChatMessage.builder().role("user").content(text).build()
-                    ))
-                    .temperature(hunyuanConfig.getTemperature())
-                    .maxTokens(hunyuanConfig.getMaxTokens())
-                    .build();
+            String translatedText = null;
+            if (!context.isEmpty()) {
+                translatedText = requestTranslation(buildContextMessages(destLangText, text, context), destLangText);
+                if (containsContextTranslation(translatedText, context)) {
+                    log.warn("hunyuan translated the context as well, retry without context: {}", translatedText);
+                    translatedText = null;
+                }
+            }
 
-            HttpHeaders headers = new HttpHeaders();
-            headers.setContentType(MediaType.APPLICATION_JSON);
-            headers.setAccept(List.of(MediaType.APPLICATION_JSON));
-
-            ResponseEntity<ChatCompletionResp> response = restTemplate.exchange(
-                    hunyuanConfig.getUrl(),
-                    HttpMethod.POST,
-                    new HttpEntity<>(req, headers),
-                    ChatCompletionResp.class
-            );
-
-            String translatedText = extractContent(response.getBody());
-            log.info("hunyuan translate result: {} -> {}, {}", destLangText, translatedText, response.getStatusCode());
+            if (StringUtils.isBlank(translatedText)) {
+                translatedText = requestTranslation(buildMessages(destLangText, text), destLangText);
+            }
 
             if (StringUtils.isNotBlank(translatedText)) {
                 speechResult.setText(translatedText.trim());
@@ -92,6 +87,80 @@ public class HunyuanTranslateService {
         }
 
         return speechResult;
+    }
+
+    private List<ChatMessage> buildMessages(String destLangText, String text) {
+        String systemPrompt = hunyuanConfig.getSystemPrompt().replace("{destLang}", destLangText);
+
+        return List.of(
+                ChatMessage.builder().role("system").content(systemPrompt).build(),
+                ChatMessage.builder().role("user").content(text).build()
+        );
+    }
+
+    /**
+     * hunyuan-mt is a single-turn translation model, so the context goes into one user message
+     * instead of a chat history, otherwise it tends to translate the history again.
+     */
+    private List<ChatMessage> buildContextMessages(String destLangText, String text,
+                                                   List<TranslationContextHolder.Entry> context) {
+        StringBuilder contextText = new StringBuilder();
+        for (int i = 0; i < context.size(); i++) {
+            TranslationContextHolder.Entry entry = context.get(i);
+            if (i > 0) {
+                contextText.append('\n');
+            }
+            contextText.append(i + 1).append(". ").append(entry.source());
+            if (StringUtils.isNotBlank(entry.translation())) {
+                contextText.append("\n   ").append(entry.translation());
+            }
+        }
+
+        String prompt = hunyuanConfig.getContextPrompt()
+                .replace("{context}", contextText)
+                .replace("{destLang}", destLangText)
+                .replace("{text}", text);
+
+        return List.of(ChatMessage.builder().role("user").content(prompt).build());
+    }
+
+    private String requestTranslation(List<ChatMessage> messages, String destLangText) {
+        ChatCompletionReq req = ChatCompletionReq.builder()
+                .model(hunyuanConfig.getModel())
+                .messages(messages)
+                .temperature(hunyuanConfig.getTemperature())
+                .maxTokens(hunyuanConfig.getMaxTokens())
+                .build();
+
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.APPLICATION_JSON);
+        headers.setAccept(List.of(MediaType.APPLICATION_JSON));
+
+        ResponseEntity<ChatCompletionResp> response = restTemplate.exchange(
+                hunyuanConfig.getUrl(),
+                HttpMethod.POST,
+                new HttpEntity<>(req, headers),
+                ChatCompletionResp.class
+        );
+
+        String translatedText = extractContent(response.getBody());
+        log.info("hunyuan translate result: {} -> {}, {}", destLangText, translatedText, response.getStatusCode());
+
+        return translatedText;
+    }
+
+    /**
+     * Short translations such as "Amen." legitimately repeat, so only longer ones count as leaked context.
+     */
+    private boolean containsContextTranslation(String translatedText, List<TranslationContextHolder.Entry> context) {
+        if (StringUtils.isBlank(translatedText)) {
+            return false;
+        }
+
+        return context.stream()
+                .map(TranslationContextHolder.Entry::translation)
+                .filter(t -> t != null && t.length() >= MIN_LEAK_CHECK_LENGTH)
+                .anyMatch(translatedText::contains);
     }
 
     private String resolveLangName(String destLang) {

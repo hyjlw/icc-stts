@@ -10,6 +10,7 @@ import org.icc.broadcast.utils.ThreadPoolExecutorFactory;
 import org.springframework.stereotype.Service;
 
 import java.util.Date;
+import java.util.List;
 import java.util.concurrent.*;
 
 @Service
@@ -20,6 +21,7 @@ public class AudioTranslationService {
     private static final Executor TRANS_POOL = ThreadPoolExecutorFactory.getSingle(10000);
 
     private final HunyuanTranslateService hunyuanTranslateService;
+    private final TranslationContextHolder translationContextHolder;
 
     private final AudioGenerateService audioGenerateService;
     private final BroadcastAudioService broadcastAudioService;
@@ -34,11 +36,13 @@ public class AudioTranslationService {
                 String srcLang = audioInfo.getSrcLang();
                 String destLang = audioInfo.getDestLang();
                 String text = audioInfo.getRawText();
+                String sessionId = audioInfo.getSessionId();
 
                 long startTime = System.currentTimeMillis();
                 String provider = hunyuanTranslateService.getProvider();
 
-                SpeechResult speechResult = hunyuanTranslateService.translateText(srcLang, destLang, text);
+                List<TranslationContextHolder.Entry> context = translationContextHolder.get(sessionId, destLang);
+                SpeechResult speechResult = hunyuanTranslateService.translateText(srcLang, destLang, text, context);
 
                 if(speechResult == null) {
                     log.warn("No translation result from {}", provider);
@@ -52,6 +56,8 @@ public class AudioTranslationService {
                 log.info("translate result: {}, time cost: {}", speechResult, (speechResult.getEndTime() - speechResult.getStartTime()));
 
                 audioInfo.setTranslatedText(speechResult.getText());
+                translationContextHolder.add(sessionId, destLang, text,
+                        speechResult.isSuccess() ? speechResult.getText() : null);
 
                 audioInfo.getTimes().add(ProcessTime.builder()
                         .type(ProcessType.TRANSLATION.getCode())

@@ -21,6 +21,23 @@ public class HunyuanConfig {
     private String systemPrompt = "Translate the following segment into {destLang}, without additional explanation.";
 
     /**
+     * number of previous sentences sent along as context, 0 disables context
+     */
+    private Integer contextSize = 3;
+    /**
+     * context is dropped when the previous sentence is older than this, 0 never drops it
+     */
+    private Integer contextMaxGapSeconds = 60;
+    /**
+     * placeholders: {context}, {destLang}, {text}
+     */
+    private String contextPrompt = "The following are the previous sentences and their {destLang} translations, for reference only:\n"
+            + "{context}\n\n"
+            + "Translate only the following segment into {destLang}, without additional explanation. "
+            + "Do not translate the previous sentences again.\n\n"
+            + "{text}";
+
+    /**
      * dest lang code -> English language name used in the system prompt, e.g. my-MM -> Burmese
      */
     private Map<String, String> langMap = new HashMap<>(Map.of(
