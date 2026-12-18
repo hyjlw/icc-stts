@@ -11,7 +11,6 @@ import org.springframework.stereotype.Service;
 import javax.annotation.PostConstruct;
 import javax.sound.sampled.*;
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -39,6 +38,22 @@ public class AudioPlayService {
     private final static int SAMPLE_RATE = 16000;
     private final static int BITS_PER_SAMPLE = 16;
     private final static int CHANNELS = 1;
+    private final static int FRAME_SIZE = BITS_PER_SAMPLE / 8 * CHANNELS;
+    // 10ms at 16kHz
+    private final static int DEFAULT_FADE_SAMPLES = SAMPLE_RATE / 100;
+    // 20ms of silence per write
+    private final static byte[] SILENCE = new byte[SAMPLE_RATE * FRAME_SIZE / 50];
+    // keep about 60ms queued in the device so it never underruns
+    private final static int MIN_BUFFERED_BYTES = SILENCE.length * 3;
+    private final static long POLL_INTERVAL_MS = 10;
+
+    private final static AudioFormat PLAY_FORMAT = new AudioFormat(
+            SAMPLE_RATE, // Sample rate (samples per second)
+            BITS_PER_SAMPLE,    // Bits per sample
+            CHANNELS,     // Number of channels (1 for mono, 2 for stereo)
+            true,  // Signed (true for signed PCM, false for unsigned)
+            false  // Big endian (true for big endian, false for little endian)
+    );
 
     private  DataLine.Info info;
     private  SourceDataLine line;
@@ -64,20 +79,15 @@ public class AudioPlayService {
             return;
         }
 
-        try (FileInputStream fis = new FileInputStream(destAudioFile)) {
-            byte[] audioBuffer = new byte[BUFFER_SIZE]; // Define a suitable buffer size
-            int bytesRead;
-            int seq = 0;
-            while ((bytesRead = fis.read(audioBuffer)) != -1) {
-                byte []copiedBytes = Arrays.copyOf(audioBuffer, bytesRead);
+        try (AudioInputStream ais = openPcmStream(destAudioFile)) {
+            byte[] pcm = ais.readAllBytes();
+            pcm = Arrays.copyOf(pcm, pcm.length - pcm.length % FRAME_SIZE);
 
-                if(seq < audioPlayConfig.getLowVolumeSegCount()) {
-                    for(int i = 0; i < copiedBytes.length; i++) {
-                        if(copiedBytes[i] > 1) {
-                            copiedBytes[i] = 1;
-                        }
-                    }
-                }
+            applyFade(pcm);
+
+            int seq = 0;
+            for (int offset = 0; offset < pcm.length; offset += BUFFER_SIZE) {
+                byte[] copiedBytes = Arrays.copyOfRange(pcm, offset, Math.min(offset + BUFFER_SIZE, pcm.length));
 
                 AudioByteInfo audioByteInfo = AudioByteInfo.builder()
                         .timestamp(audioInfo.getTimestamp())
@@ -94,21 +104,63 @@ public class AudioPlayService {
             if(!validToPlay && audioFileCount > audioPlayConfig.getMinFileCount()) {
                 validToPlay = true;
             }
-        } catch (IOException | InterruptedException e) {
+        } catch (IOException | UnsupportedAudioFileException | IllegalArgumentException | InterruptedException e) {
             log.error("read audio: {} bytes error", filePath, e);
         }
+    }
+
+    /**
+     * WAV files carry a RIFF header that must not reach the line as samples,
+     * so decode through AudioSystem and convert to the line format if needed.
+     */
+    private AudioInputStream openPcmStream(File audioFile) throws IOException, UnsupportedAudioFileException {
+        AudioInputStream ais = AudioSystem.getAudioInputStream(audioFile);
+        AudioFormat srcFormat = ais.getFormat();
+        if (PLAY_FORMAT.matches(srcFormat)) {
+            return ais;
+        }
+
+        log.warn("audio file: {} format {} differs from play format {}, converting", audioFile, srcFormat, PLAY_FORMAT);
+        return AudioSystem.getAudioInputStream(PLAY_FORMAT, ais);
+    }
+
+    /**
+     * Linear fade-in/out on 16-bit little-endian mono samples, so every clip starts
+     * and ends at zero amplitude and no click is produced at clip boundaries.
+     */
+    private void applyFade(byte[] pcm) {
+        int totalSamples = pcm.length / FRAME_SIZE;
+        if (totalSamples == 0) {
+            return;
+        }
+
+        Integer lowVolumeSegCount = audioPlayConfig.getLowVolumeSegCount();
+        int fadeInSamples = lowVolumeSegCount != null && lowVolumeSegCount > 0
+                ? lowVolumeSegCount * BUFFER_SIZE / FRAME_SIZE
+                : DEFAULT_FADE_SAMPLES;
+        fadeInSamples = Math.min(fadeInSamples, totalSamples);
+        int fadeOutSamples = Math.min(DEFAULT_FADE_SAMPLES, totalSamples);
+
+        for (int i = 0; i < fadeInSamples; i++) {
+            scaleSample(pcm, i, (double) i / fadeInSamples);
+        }
+        for (int i = 0; i < fadeOutSamples; i++) {
+            scaleSample(pcm, totalSamples - 1 - i, (double) i / fadeOutSamples);
+        }
+    }
+
+    private static void scaleSample(byte[] pcm, int sampleIndex, double gain) {
+        int pos = sampleIndex * FRAME_SIZE;
+        short sample = (short) ((pcm[pos] & 0xFF) | (pcm[pos + 1] << 8));
+        int scaled = (int) Math.round(sample * gain);
+        pcm[pos] = (byte) scaled;
+        pcm[pos + 1] = (byte) (scaled >> 8);
     }
 
 
     @PostConstruct
     public void doPlayAudio() {
-        AudioFormat audioFormat = new AudioFormat(
-                SAMPLE_RATE, // Sample rate (samples per second)
-                BITS_PER_SAMPLE,    // Bits per sample
-                CHANNELS,     // Number of channels (1 for mono, 2 for stereo)
-                true,  // Signed (true for signed PCM, false for unsigned)
-                false  // Big endian (true for big endian, false for little endian)
-        );
+        AudioFormat audioFormat = PLAY_FORMAT;
 
         try {
             info = new DataLine.Info(SourceDataLine.class, audioFormat);
@@ -119,19 +171,23 @@ public class AudioPlayService {
 
             new Thread(() -> {
                 for (;;) {
-                    if(!validToPlay) {
-                        try {
-                            TimeUnit.MILLISECONDS.sleep(100);
-                        } catch (InterruptedException e) {
-                            log.error("sleep error");
+                    try {
+                        AudioByteInfo audioInfo = validToPlay
+                                ? concurrentLinkedQueue.poll(POLL_INTERVAL_MS, TimeUnit.MILLISECONDS)
+                                : null;
+                        if (audioInfo != null) {
+                            this.doPlayAudio2(audioInfo);
+                            continue;
                         }
 
-                        continue;
-                    }
-                    try {
-                        AudioByteInfo audioInfo = concurrentLinkedQueue.take();
-
-                        this.doPlayAudio2(audioInfo);
+                        // keep the device fed with silence, but only a little ahead of playback,
+                        // otherwise queued silence delays the next real clip
+                        int buffered = line.getBufferSize() - line.available();
+                        if (buffered < MIN_BUFFERED_BYTES) {
+                            line.write(SILENCE, 0, SILENCE.length);
+                        } else if (!validToPlay) {
+                            TimeUnit.MILLISECONDS.sleep(POLL_INTERVAL_MS);
+                        }
                     } catch (InterruptedException e) {
                         log.error("take audio info error", e);
                     }
@@ -151,19 +207,11 @@ public class AudioPlayService {
     private void doPlayAudio2(AudioByteInfo audioInfo) {
         byte[] bytes = audioInfo.getBytes();
 
-        // fix illegal request to write non-integral number of frames (874 bytes, frameSize = 4 bytes)
-
-        int rest = bytes.length % 4;
+        // SourceDataLine rejects writes that are not a whole number of frames
+        int frameSize = line.getFormat().getFrameSize();
+        int rest = bytes.length % frameSize;
         if(rest > 0) {
-            int len = bytes.length + rest;
-            byte []newBytes = new byte[len];
-            System.arraycopy(bytes, 0, newBytes, 0, bytes.length);
-
-            for(int i = 0; i < rest; i++) {
-                newBytes[len - i - 1] = 0;
-            }
-
-            bytes = newBytes;
+            bytes = Arrays.copyOf(bytes, bytes.length + frameSize - rest);
         }
 
         line.write(bytes, 0, bytes.length);
