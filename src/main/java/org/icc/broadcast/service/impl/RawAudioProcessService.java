@@ -32,7 +32,16 @@ public class RawAudioProcessService implements AudioProcessService {
 
     @Override
     public void handleSocketMsg(SocketMsg socketMsg) {
+        if (socketMsg == null || socketMsg.getData() == null) {
+            log.warn("socket message has no data, skip");
+            return;
+        }
+
         PushAudioInfo pushAudioInfo = JSONObject.parseObject(JSON.toJSONString(socketMsg.getData()), PushAudioInfo.class);
+        if (pushAudioInfo == null) {
+            log.warn("socket message data cannot be parsed, skip");
+            return;
+        }
 
         AudioInfo audioInfo = AudioInfo.builder()
                 .serialId(pushAudioInfo.getSerialId())
@@ -43,11 +52,25 @@ public class RawAudioProcessService implements AudioProcessService {
                 .destModel(destLangModel)
                 .provider(provider)
                 .rawText(pushAudioInfo.getText())
-                .timestamp(pushAudioInfo.getTimestamp())
+                .timestamp(resolveTimestamp(pushAudioInfo, socketMsg))
                 .audioMetas(new ArrayList<>())
                 .times(new ArrayList<>())
                 .build();
 
         audioTranslationService.translateAudio(audioInfo);
+    }
+
+    /**
+     * The payload timestamp is optional. Fall back to the envelope timestamp,
+     * then to the local clock, so a missing value is never unboxed into the primitive field.
+     */
+    private long resolveTimestamp(PushAudioInfo pushAudioInfo, SocketMsg socketMsg) {
+        if (pushAudioInfo.getTimestamp() != null) {
+            return pushAudioInfo.getTimestamp();
+        }
+        if (socketMsg.getTimestamp() > 0) {
+            return socketMsg.getTimestamp();
+        }
+        return System.currentTimeMillis();
     }
 }

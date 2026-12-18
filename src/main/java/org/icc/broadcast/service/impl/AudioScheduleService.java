@@ -83,6 +83,9 @@ public class AudioScheduleService {
 
     public void stopSession() {
         this.started = false;
+        if (audioWebSocketClient != null) {
+            audioWebSocketClient.setStarted(false);
+        }
     }
 
     public void onWsClosed() {
